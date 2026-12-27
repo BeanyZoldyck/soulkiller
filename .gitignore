@@ -1,0 +1,30 @@
+# Privacy first: NEVER commit personal DM exports or processed personal datasets!
+soulkiller_raw_exports/
+data/raw/
+data/processed/
+*.personal.jsonl
+*archive*.zip
+
+# Model checkpoints, adapters & GGUF weights
+*_ckpt/
+*_lora/
+*_gguf/
+checkpoints/
+outputs/
+*.gguf
+*.safetensors
+*.bin
+wandb/
+
+# Python / OS / IDE
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.ipynb_checkpoints/
+.DS_Store

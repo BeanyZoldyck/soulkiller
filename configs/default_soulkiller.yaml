@@ -1,0 +1,50 @@
+persona:
+  name: "v_engram"
+  handles:
+    - "v_engram"
+    - "your_discord_handle"
+    - "your_ig_name"
+    - "@your_twitter"
+
+data:
+  upload_dir: "./soulkiller_raw_exports"
+  source_mode: "synthetic_demo_plus_uploads"  # or "uploads_only"
+  burst_merge_seconds: 180
+  session_gap_minutes: 90
+  max_context_turns: 8
+  include_ambient_context_tag: true
+  eval_holdout_ratio: 0.10
+
+epistemic:
+  enabled: true
+  ood_mix_ratio: 0.12            # 12% synthetic OOD "in-voice ignorance" examples during SFT/GRPO
+  high_familiarity_threshold: 0.52
+  low_familiarity_threshold: 0.30
+  knn_neighbors: 5
+  enable_activation_steering: true
+  steering_alpha: 0.85           # Strength of -v_expert subtraction when familiarity is LOW
+
+model:
+  backbone: "unsloth/Qwen3-4B-Instruct-2507-unsloth-bnb-4bit"
+  max_seq_length: 2048
+  load_in_4bit: true
+  early_layer_freeze_ratio: 0.55 # Freeze bottom 55% (syntax/context); adapt top 45% (latent persona decode)
+  lora_rank: 32
+  lora_alpha: 32
+  use_rslora: true
+
+sft:
+  output_dir: "./checkpoints/sft"
+  max_steps: 150
+  learning_rate: 1.5e-4
+  per_device_batch_size: 2
+  gradient_accumulation_steps: 4
+
+grpo:
+  output_dir: "./checkpoints/grpo"
+  max_steps: 100
+  learning_rate: 8.0e-6
+  num_generations: 4
+  gradient_accumulation_steps: 2
+  max_completion_length: 192
+  kl_beta: 0.03

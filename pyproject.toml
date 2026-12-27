@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "soulkiller"
+version = "0.1.0"
+description = "Personal verbal engram post-training for Qwen3 & Gemma 3 via late-layer rsLoRA, DM burst windowing, stylometric GRPO, and epistemic boundary clamping."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "pyyaml>=6.0",
+    "numpy>=1.24.0",
+]
+
+[project.optional-dependencies]
+train = [
+    "torch>=2.4.0",
+    "unsloth",
+    "trl>=0.15.0",
+    "peft>=0.14.0",
+    "accelerate>=1.0.0",
+    "bitsandbytes>=0.44.0",
+    "datasets>=3.0.0",
+    "sentence-transformers>=3.0.0",
+    "scikit-learn>=1.4.0",
+    "matplotlib>=3.8.0",
+]
+ui = [
+    "gradio>=5.0.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+soulkiller = "soulkiller.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
