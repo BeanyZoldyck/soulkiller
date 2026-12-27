@@ -19,7 +19,9 @@ class PersonaConfig:
 @dataclass
 class DataConfig:
     upload_dir: str = "./soulkiller_raw_exports"
+    drive_source: str = ""
     source_mode: str = "synthetic_demo_plus_uploads"
+    scrub_pii: bool = True
     burst_merge_seconds: int = 180
     session_gap_minutes: int = 90
     max_context_turns: int = 8
@@ -31,6 +33,7 @@ class DataConfig:
 class EpistemicConfig:
     enabled: bool = True
     ood_mix_ratio: float = 0.12
+    hedged_mix_ratio: float = 0.06
     high_familiarity_threshold: float = 0.52
     low_familiarity_threshold: float = 0.30
     knn_neighbors: int = 5
@@ -46,6 +49,7 @@ class ModelConfig:
     early_layer_freeze_ratio: float = 0.55
     lora_rank: int = 32
     lora_alpha: int = 32
+    rank_schedule: str = "ramp"  # "step" (uniform late rank) or "ramp" (half-rank transition -> full-rank top decode)
     use_rslora: bool = True
 
 

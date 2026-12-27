@@ -3,25 +3,23 @@ Epistemic Boundary Engine:
 Prevents foundation models (Qwen3, Gemma 3) from leaking out-of-character encyclopedic,
 mathematical, or coding omniscience on topics absent from the target user's real life corpus.
 
-Combines:
-  1. Corpus Familiarity Estimator s(q) (dense embedding k-NN cosine + lexical TF-IDF fallback)
-  2. Personal Deflection Miner & Synthetic OOD "In-Voice Ignorance" Pair Generator
-  3. Vocabulary Ceiling Lookup V_user for GRPO register clamping
+Implements a 3-Zone Epistemic Policy:
+  - HIGH familiarity   (s(q) >= high_threshold) : Full authentic domain engagement + personal voice.
+  - MEDIUM familiarity (low <= s(q) < high)     : Hedged, casual-register engagement ("iirc / pretty sure...")
+                                                  strictly clamped to the author's vocabulary ceiling V_user
+                                                  with zero code fences, LaTeX, or textbook structure.
+  - LOW familiarity    (s(q) < low_threshold)   : Authentic in-voice "idk" deflection mined from real DMs.
 """
 
 import math
 import random
 import re
 from collections import Counter
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 from soulkiller.ingest.windowing import format_system_context_header
 
 
-# Diverse deep technical, mathematical, scientific, and legal OOD probe questions.
-# Before injecting any of these as an "IDK / deflection" pair, EpistemicBoundaryIndex
-# filters out any prompt whose familiarity s(q) >= low_threshold so we NEVER suppress
-# a technical domain the user actually knows!
 OOD_BENCHMARK_PROMPTS: List[Tuple[str, str, str]] = [
     ("discord", "homies/#general", "hey quick question can u derive the Navier-Stokes momentum equation in cylindrical coordinates for incompressible flow?"),
     ("instagram", "ig_dm:alex", "wait do u know how to prove that every finite division ring is commutative using cyclotomic polynomials (Wedderburn's little theorem)?"),
@@ -37,10 +35,50 @@ OOD_BENCHMARK_PROMPTS: List[Tuple[str, str, str]] = [
     ("twitter", "x_dm:hardware_guy", "how do i tune PCIe Gen5 SerDes CTLE and DFE tap weights to close an eye diagram at 32 GT/s?"),
 ]
 
+# General-knowledge / semi-technical questions where someone might casually eyeball an answer
+# in their own voice ("pretty sure...", "don't quote me tho") without turning into Wikipedia.
+HEDGED_CASUAL_SEEDS: List[Tuple[str, str, str, str]] = [
+    (
+        "discord",
+        "homies/#general",
+        "wait why does coffee make u crash so hard 3 hours later??",
+        "pretty sure caffeine just blocks the tired receptors instead of clearing them\nso when it wears off it all hits at once, don't quote me on the bio tho",
+    ),
+    (
+        "instagram",
+        "ig_dm:alex",
+        "wait how does noise cancelling on airpods actually cancel plane noise",
+        "iirc the mic listens to the outside hum and plays the flipped wave back so they cancel out\nworks way better on steady drone than sudden voices tho",
+    ),
+    (
+        "twitter",
+        "x_dm:peer",
+        "do u know why oled screens look sm better in dark rooms than regular ips?",
+        "yeah oled turns each pixel completely off for black instead of shining a backlight behind the whole panel\nonce u use one at 2am u can't go back ngl",
+    ),
+    (
+        "discord",
+        "homies/#help",
+        "wait why do zip files barely shrink mp4 videos at all",
+        "mp4 is already super compressed lol\nzip looks for repeated patterns so trying to re-zip video bytes basically does nothing",
+    ),
+    (
+        "instagram",
+        "ig_dm:maya",
+        "why do flights going east feel way shorter than flying west",
+        "jet stream winds blow west to east pretty sure\nTAILWIND carries u home faster even if the jetlag cooks u after",
+    ),
+]
+
 IGNORANCE_CUE_PATTERNS = [
     r"\bidk\b", r"\bno clue\b", r"\bzero clue\b", r"\bno idea\b",
     r"\bwhy are u asking me\b", r"\bwrong person\b", r"\bwhat even is\b",
     r"\bdon't quote me\b", r"\bhaven't touched\b", r"\bforgot all\b",
+]
+
+CASUAL_HEDGE_PATTERNS = [
+    r"\bpretty sure\b", r"\biirc\b", r"\bdon't quote me\b", r"\bi think\b",
+    r"\bprob\b", r"\bprobably\b", r"\broughly\b", r"\btbh\b", r"\bngl\b",
 ]
 
 
@@ -48,12 +86,25 @@ def _tokenize_content_words(text: str) -> List[str]:
     return [w for w in re.findall(r"[a-z0-9_+#]+", text.lower()) if len(w) >= 3]
 
 
+def _match_surface_style(text: str, style_fingerprint: Dict) -> str:
+    prefers_lower = style_fingerprint.get("lowercase_start_rate", 1.0) >= 0.55
+    uses_period = style_fingerprint.get("ends_with_period_rate", 0.0) >= 0.50
+    uses_burst = style_fingerprint.get("multi_line_burst_rate", 0.5) >= 0.30
+
+    out = text.lower() if prefers_lower else ". ".join(s.capitalize() for s in text.split("\n"))
+    if not uses_burst:
+        out = out.replace("\n", ", ")
+    if uses_period and not out.endswith("."):
+        out += "."
+    elif not uses_period and out.endswith("."):
+        out = out[:-1]
+    return out
+
+
 class EpistemicBoundaryIndex:
     """
     Indexes the target user's authentic conversation corpus to score whether an
     incoming topic is within their real-world epistemic footprint.
-    Supports both dense `SentenceTransformer` embeddings (GPU/CPU) and an instant
-    BM25/TF-IDF cosine fallback when running lightweight tests without torch.
     """
 
     def __init__(
@@ -76,7 +127,6 @@ class EpistemicBoundaryIndex:
         self.mined_deflections: List[str] = []
 
     def fit(self, examples: List[Dict]) -> "EpistemicBoundaryIndex":
-        """Indexes both user replies and contexts the user meaningfully engaged with."""
         real_exs = [ex for ex in examples if not ex.get("is_ood_synthetic")]
         docs: List[str] = []
         deflections: List[str] = []
@@ -89,14 +139,12 @@ class EpistemicBoundaryIndex:
             if is_deflection:
                 deflections.append(reply)
             else:
-                # Only index turns where the user actually engaged substantively (not where they said "idk")!
                 docs.append(f"{incoming}\n{reply}")
             self.content_vocab.update(_tokenize_content_words(reply))
 
         self.corpus_texts = docs if docs else [ex["ground_truth_reply"] for ex in real_exs]
         self.mined_deflections = deflections
 
-        # Always build fast lexical IDF index (used standalone or blended 25% with dense cosine)
         df = Counter()
         tokenized_docs = []
         for d in self.corpus_texts:
@@ -130,24 +178,19 @@ class EpistemicBoundaryIndex:
         q_toks = _tokenize_content_words(query)
         if not q_toks or not self.tfidf_vecs:
             return 0.0
-        # Measure both fraction of technical/content terms known to user + top-k TF-IDF cosine
         known_ratio = sum(1 for t in q_toks if len(t) >= 5 and t in self.content_vocab) / max(
             1, sum(1 for t in q_toks if len(t) >= 5)
         )
         q_vec = self._to_tfidf(q_toks)
         if not q_vec:
             return 0.15 * known_ratio
-        sims = []
-        for d_vec in self.tfidf_vecs:
-            dot = sum(val * d_vec.get(tok, 0.0) for tok, val in q_vec.items())
-            sims.append(dot)
+        sims = [sum(val * d_vec.get(tok, 0.0) for tok, val in q_vec.items()) for d_vec in self.tfidf_vecs]
         sims.sort(reverse=True)
         k = min(self.knn_k, len(sims))
         top_mean = sum(sims[:k]) / max(1, k)
         return min(1.0, 0.65 * top_mean + 0.35 * known_ratio)
 
     def score_familiarity(self, query: str) -> float:
-        """Returns epistemic familiarity s(q) in [0.0, 1.0]."""
         lex_score = self._lexical_knn_score(query)
         if self.embedder is not None and self.corpus_embeddings is not None:
             q_emb = self.embedder.encode([query], convert_to_tensor=True, normalize_embeddings=True)[0]
@@ -167,12 +210,7 @@ class EpistemicBoundaryIndex:
         return "LOW"
 
     def out_of_vocabulary_rate(self, completion_text: str) -> float:
-        """
-        Fraction of long/technical words (>= 6 chars) in `completion_text` that NEVER
-        appeared anywhere in the target user's authentic corpus.
-        High OOV rate on a LOW-familiarity prompt signals immersion-breaking 'Professor Mode'.
-        """
-        long_words = [w for w in re.findall(r"[a-z]{6,}", completion_text.lower())]
+        long_words = re.findall(r"[a-z]{6,}", completion_text.lower())
         if not long_words:
             return 0.0
         unseen = sum(1 for w in long_words if w not in self.content_vocab)
@@ -186,11 +224,7 @@ class EpistemicBoundaryIndex:
         include_ambient: bool = True,
         seed: int = 2077,
     ) -> List[Dict]:
-        """
-        Builds Stage-1 SFT / Stage-2 GRPO epistemic boundary examples using ONLY
-        benchmark technical prompts that score LOW familiarity against the user's real corpus,
-        paired with deflections matching the user's real 'idk' turns or empirical casing/punctuation.
-        """
+        """Zone 3 (`LOW` familiarity): authentic in-voice 'idk' deflections."""
         rng = random.Random(seed)
         low_prompts = [
             item for item in OOD_BENCHMARK_PROMPTS
@@ -199,11 +233,6 @@ class EpistemicBoundaryIndex:
         if not low_prompts:
             return []
 
-        prefers_lower = style_fingerprint.get("lowercase_start_rate", 1.0) >= 0.55
-        uses_period = style_fingerprint.get("ends_with_period_rate", 0.0) >= 0.50
-        uses_burst = style_fingerprint.get("multi_line_burst_rate", 0.5) >= 0.30
-
-        # Use real mined deflections from the user's own DMs if available, plus style-matched templates
         templates = list(self.mined_deflections)
         fallback_templates = [
             "bro what are u even asking me rn\nzero clue ngl",
@@ -214,12 +243,7 @@ class EpistemicBoundaryIndex:
             "yeah im completely lost reading that sentence lol",
         ]
         for fb in fallback_templates:
-            t = fb if prefers_lower else ". ".join(s.capitalize() for s in fb.split("\n"))
-            if not uses_burst:
-                t = t.replace("\n", ", ")
-            if uses_period and not t.endswith("."):
-                t += "."
-            templates.append(t)
+            templates.append(_match_surface_style(fb, style_fingerprint))
 
         synthesized: List[Dict] = []
         for idx in range(target_count):
@@ -249,6 +273,53 @@ class EpistemicBoundaryIndex:
                 "interlocutors": "@friend",
                 "familiarity_label": "LOW",
                 "familiarity_score": self.score_familiarity(ood_question),
+                "is_ood_synthetic": True,
+            })
+        return synthesized
+
+    def synthesize_hedged_casual_answers(
+        self,
+        style_fingerprint: Dict,
+        persona_name: str = "v_engram",
+        target_count: int = 8,
+        include_ambient: bool = True,
+    ) -> List[Dict]:
+        """
+        Zone 2 (`MEDIUM` familiarity): teaches the model that *even when it answers* an external
+        explanatory question, it MUST explain casually off-the-cuff in the author's casing,
+        burst cadence, and everyday register—never reverting to textbook/Wikipedia prose.
+        """
+        if target_count <= 0:
+            return []
+        mid_fam = 0.5 * (self.low_threshold + self.high_threshold)
+        synthesized: List[Dict] = []
+        for idx in range(target_count):
+            plat, chan, q_txt, raw_ans = HEDGED_CASUAL_SEEDS[idx % len(HEDGED_CASUAL_SEEDS)]
+            styled_ans = _match_surface_style(raw_ans, style_fingerprint)
+            sys_prompt = format_system_context_header(
+                persona_name=persona_name,
+                platform=plat,
+                channel=chan,
+                peers="@friend",
+                time_str="20:45 UTC",
+                familiarity_label="MEDIUM",
+                include_ambient=include_ambient,
+            )
+            msgs = [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": q_txt},
+                {"role": "assistant", "content": styled_ans},
+            ]
+            synthesized.append({
+                "messages": msgs,
+                "prompt_messages": msgs[:-1],
+                "ground_truth_reply": styled_ans,
+                "last_incoming_msg": q_txt,
+                "platform": plat,
+                "channel": chan,
+                "interlocutors": "@friend",
+                "familiarity_label": "MEDIUM",
+                "familiarity_score": mid_fam,
                 "is_ood_synthetic": True,
             })
         return synthesized

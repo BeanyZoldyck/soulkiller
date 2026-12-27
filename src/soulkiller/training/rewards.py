@@ -11,7 +11,11 @@ import math
 import re
 from typing import Callable, Dict, List, Optional
 
-from soulkiller.fingerprint.epistemic import EpistemicBoundaryIndex, IGNORANCE_CUE_PATTERNS
+from soulkiller.fingerprint.epistemic import (
+    CASUAL_HEDGE_PATTERNS,
+    EpistemicBoundaryIndex,
+    IGNORANCE_CUE_PATTERNS,
+)
 
 
 AI_SLOP_PATTERNS = [
@@ -182,19 +186,25 @@ def build_soulkiller_reward_suite(
             score = -0.60 * max(0.0, oov_rate - 0.35)
 
             if fam < epistemic_index.low_threshold:
-                # Out-of-Distribution / Alien technical topic!
-                # 1) Hard penalize textbook / code-block / LaTeX professor mode
+                # Zone 3 (LOW / Alien technical topic): deflect in-voice OR ultra-casual hedge with zero jargon
                 for pat in PROFESSOR_TELL_PATTERNS:
                     if re.search(pat, txt, flags=re.IGNORECASE):
                         score -= 0.90
-                # 2) Penalize extra-high unseen technical jargon
                 score -= 1.10 * oov_rate
-                # 3) Penalize essay-length explanations on topics the target doesn't know
                 if len(txt) > 1.75 * max(60.0, fp["median_chars"]):
                     score -= 0.70
-                # 4) Reward authentic in-voice uncertainty / deflection / casual pushback
                 if any(re.search(pat, low) for pat in IGNORANCE_CUE_PATTERNS) or "?" in txt:
                     score += 0.85
+                elif oov_rate <= 0.20 and any(re.search(pat, low) for pat in CASUAL_HEDGE_PATTERNS):
+                    score += 0.45
+            elif fam < epistemic_index.high_threshold:
+                # Zone 2 (MEDIUM / Adjacent topic): allowed to answer, but strictly in casual register!
+                for pat in PROFESSOR_TELL_PATTERNS:
+                    if fp.get("code_fence_rate", 0.0) < 0.05 and re.search(pat, txt, flags=re.IGNORECASE):
+                        score -= 0.65
+                score -= 0.75 * max(0.0, oov_rate - 0.25)
+                if any(re.search(pat, low) for pat in CASUAL_HEDGE_PATTERNS):
+                    score += 0.35
 
             rewards.append(float(score))
         return rewards

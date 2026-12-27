@@ -8,7 +8,9 @@ persona:
 
 data:
   upload_dir: "./soulkiller_raw_exports"
-  source_mode: "synthetic_demo_plus_uploads"  # or "uploads_only"
+  drive_source: ""                              # Optional Google Drive folder URL, folder ID, or /content/drive/MyDrive/... path
+  source_mode: "synthetic_demo_plus_uploads"    # Switch to "uploads_only" once your Drive dataset is linked
+  scrub_pii: true                               # Redacts accidental API keys, credit cards, SSNs, phone numbers & emails
   burst_merge_seconds: 180
   session_gap_minutes: 90
   max_context_turns: 8
@@ -17,7 +19,8 @@ data:
 
 epistemic:
   enabled: true
-  ood_mix_ratio: 0.12            # 12% synthetic OOD "in-voice ignorance" examples during SFT/GRPO
+  ood_mix_ratio: 0.12            # 12% LOW-familiarity OOD "in-voice ignorance" examples
+  hedged_mix_ratio: 0.06         # 6% MEDIUM-familiarity hedged casual-register explanations (no textbook/LaTeX leak)
   high_familiarity_threshold: 0.52
   low_familiarity_threshold: 0.30
   knn_neighbors: 5
@@ -31,6 +34,7 @@ model:
   early_layer_freeze_ratio: 0.55 # Freeze bottom 55% (syntax/context); adapt top 45% (latent persona decode)
   lora_rank: 32
   lora_alpha: 32
+  rank_schedule: "ramp"          # "ramp" (r/2 bridge layers -> r final decode layers) or "step"
   use_rslora: true
 
 sft:

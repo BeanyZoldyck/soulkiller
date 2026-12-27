@@ -5,8 +5,9 @@ import random
 from pathlib import Path
 
 from soulkiller.config import SoulkillerConfig
-from soulkiller.fingerprint.epistemic import EpistemicBoundaryIndex
+from soulkiller.fingerprint.epistemic import EpistemicBoundaryIndex, OOD_BENCHMARK_PROMPTS
 from soulkiller.fingerprint.stylometrics import extract_stylometric_fingerprint
+from soulkiller.ingest.drive_sync import sync_drive_exports
 from soulkiller.ingest.parsers import discover_and_load_exports
 from soulkiller.ingest.synthetic import generate_synthetic_soulkiller_corpus
 from soulkiller.ingest.windowing import build_contextual_conversations
@@ -14,10 +15,16 @@ from soulkiller.ingest.windowing import build_contextual_conversations
 
 def _prepare_dataset_and_profile(cfg: SoulkillerConfig, embedder=None):
     random.seed(cfg.seed)
+    if cfg.data.drive_source:
+        synced = sync_drive_exports(cfg.data.drive_source, dest_dir=cfg.data.upload_dir)
+        if synced:
+            print(f"[soulkiller.drive] Synced {len(synced)} archive file(s) into {cfg.data.upload_dir}")
+
     uploaded = discover_and_load_exports(
         cfg.data.upload_dir,
         cfg.persona.normalized_handles,
         default_self_name=cfg.persona.name,
+        scrub_pii=cfg.data.scrub_pii,
     )
     if cfg.data.source_mode == "uploads_only":
         if not uploaded:
@@ -53,20 +60,42 @@ def _prepare_dataset_and_profile(cfg: SoulkillerConfig, embedder=None):
         familiarity_fn=epistemic_idx.classify_familiarity if cfg.epistemic.enabled else None,
     )
 
-    if cfg.epistemic.enabled and cfg.epistemic.ood_mix_ratio > 0:
-        ood_count = max(4, int(len(examples) * cfg.epistemic.ood_mix_ratio))
-        ood_examples = epistemic_idx.synthesize_in_voice_deflections(
-            style_fingerprint=fingerprint,
-            persona_name=cfg.persona.name,
-            target_count=ood_count,
-            include_ambient=cfg.data.include_ambient_context_tag,
-            seed=cfg.seed,
-        )
-        examples.extend(ood_examples)
+    if cfg.epistemic.enabled:
+        base_n = len(examples)
+        if cfg.epistemic.ood_mix_ratio > 0:
+            ood_count = max(4, int(base_n * cfg.epistemic.ood_mix_ratio))
+            examples.extend(
+                epistemic_idx.synthesize_in_voice_deflections(
+                    style_fingerprint=fingerprint,
+                    persona_name=cfg.persona.name,
+                    target_count=ood_count,
+                    include_ambient=cfg.data.include_ambient_context_tag,
+                    seed=cfg.seed,
+                )
+            )
+        if cfg.epistemic.hedged_mix_ratio > 0:
+            hedged_count = max(2, int(base_n * cfg.epistemic.hedged_mix_ratio))
+            examples.extend(
+                epistemic_idx.synthesize_hedged_casual_answers(
+                    style_fingerprint=fingerprint,
+                    persona_name=cfg.persona.name,
+                    target_count=hedged_count,
+                    include_ambient=cfg.data.include_ambient_context_tag,
+                )
+            )
 
     random.shuffle(examples)
     split = max(1, int(len(examples) * (1.0 - cfg.data.eval_holdout_ratio)))
     return examples[:split], examples[split:], fingerprint, epistemic_idx, uploaded, raw_corpus
+
+
+def cmd_pull_drive(args):
+    cfg = SoulkillerConfig.from_yaml(args.config)
+    dest = args.dest or cfg.data.upload_dir
+    files = sync_drive_exports(args.source, dest_dir=dest)
+    print(f"☁️ Pulled {len(files)} export file(s) from Google Drive into {dest}:")
+    for p in files:
+        print(f"   • {p} ({p.stat().st_size:,} bytes)")
 
 
 def cmd_doctor(args):
@@ -76,7 +105,7 @@ def cmd_doctor(args):
     self_msgs = sum(1 for m in raw_corpus if m.is_self)
     peer_msgs = len(raw_corpus) - self_msgs
 
-    gpu_info = "CPU-only (install torch with CUDA for local training, or use notebooks/soulkiller_engram_finetune.ipynb)"
+    gpu_info = "CPU-only (install torch with CUDA for local training, or run notebooks/soulkiller_engram_finetune.ipynb)"
     try:
         import torch
         if torch.cuda.is_available():
@@ -87,11 +116,18 @@ def cmd_doctor(args):
 
     print(f"🩺 === Soulkiller Doctor :: {cfg.persona.name} ===")
     print(f"  • Upload directory   : {cfg.data.upload_dir} ({len(uploaded)} uploaded messages found)")
+    print(f"  • PII redaction      : {'ENABLED' if cfg.data.scrub_pii else 'DISABLED'}")
     print(f"  • Active corpus      : {len(raw_corpus)} messages ({self_msgs} self / {peer_msgs} external)")
     print(f"  • Platform breakdown : {dict(plat_counts)}")
-    print(f"  • Windowed samples   : {len(train_ex)} train / {len(eval_ex)} eval (OOD mix={cfg.epistemic.ood_mix_ratio*100:.0f}%)")
+    print(
+        f"  • Windowed samples   : {len(train_ex)} train / {len(eval_ex)} eval "
+        f"(LOW OOD={cfg.epistemic.ood_mix_ratio*100:.0f}%, MEDIUM hedged={cfg.epistemic.hedged_mix_ratio*100:.0f}%)"
+    )
     print(f"  • Deflections mined  : {len(epi.mined_deflections)} authentic 'idk' turns indexed")
-    print(f"  • Backbone & split   : {cfg.model.backbone} (freeze bottom {cfg.model.early_layer_freeze_ratio*100:.0f}%)")
+    print(
+        f"  • Backbone & split   : {cfg.model.backbone} "
+        f"(freeze bottom {cfg.model.early_layer_freeze_ratio*100:.0f}%, schedule={cfg.model.rank_schedule})"
+    )
     print(f"  • Compute device     : {gpu_info}")
 
 
@@ -122,6 +158,25 @@ def cmd_export_jsonl(args):
     print(f"Wrote {len(train_ex) + len(eval_ex)} windowed training examples to {out_path}")
 
 
+def _build_steering_hook_if_enabled(model, text_tokenizer, train_ex, info, cfg: SoulkillerConfig):
+    if not (cfg.epistemic.enabled and cfg.epistemic.enable_activation_steering):
+        return None
+    from soulkiller.modeling.steering import ExpertSuppressionHook
+
+    expert_samples = [
+        f"Question: {q}\nAnswer: Certainly! Therefore, let us formally derive the theorem step by step."
+        for _, _, q in OOD_BENCHMARK_PROMPTS[:8]
+    ]
+    personal_samples = [ex["ground_truth_reply"] for ex in train_ex if not ex.get("is_ood_synthetic")][:16]
+    hook = ExpertSuppressionHook(
+        cutoff_layer=info["cutoff_layer"],
+        alpha=cfg.epistemic.steering_alpha,
+        high_threshold=cfg.epistemic.high_familiarity_threshold,
+    ).fit(model, text_tokenizer, expert_texts=expert_samples, personal_texts=personal_samples)
+    hook.attach(model)
+    return hook
+
+
 def cmd_train(args):
     import torch
     from sentence_transformers import SentenceTransformer
@@ -142,7 +197,7 @@ def cmd_train(args):
     print(
         f"Loaded {cfg.model.backbone}: froze layers 0..{info['cutoff_layer']-1}, "
         f"adapting layers {info['cutoff_layer']}..{info['num_layers']-1} "
-        f"({info['trainable_params']:,} trainable params)"
+        f"({info['trainable_params']:,} trainable params, schedule={cfg.model.rank_schedule})"
     )
 
     run_sft_stage(model, tokenizer, text_tokenizer, train_ex, eval_ex, cfg, is_gemma3=info["is_gemma3"])
@@ -161,11 +216,15 @@ def cmd_train(args):
     tokenizer.save_pretrained(save_dir)
     print(f"Saved final Soulkiller adapter to {save_dir}")
 
-    def _gen(prompt_messages, _fam):
+    steering_hook = _build_steering_hook_if_enabled(model, text_tokenizer, train_ex, info, cfg)
+
+    def _gen(prompt_messages, fam_score):
         if info["is_gemma3"]:
             FastModel.for_inference(model)
         else:
             FastLanguageModel.for_inference(model)
+        if steering_hook is not None:
+            steering_hook.set_query_familiarity(fam_score)
         p_str = format_chat_for_model(tokenizer, prompt_messages, model_name=cfg.model.backbone, add_generation_prompt=True)
         inp = text_tokenizer([p_str], return_tensors="pt").to(model.device)
         with torch.no_grad():
@@ -198,14 +257,16 @@ def cmd_chat(args):
         cfg.model.backbone = args.adapter
     device = "cuda" if torch.cuda.is_available() else "cpu"
     embedder = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2", device=device)
-    _, _, _, epi, _, _ = _prepare_dataset_and_profile(cfg, embedder=embedder)
+    train_ex, _, _, epi, _, _ = _prepare_dataset_and_profile(cfg, embedder=embedder)
     model, tokenizer, text_tokenizer, info = load_backbone_with_late_lora(cfg.model, seed=cfg.seed)
+    steering_hook = _build_steering_hook_if_enabled(model, text_tokenizer, train_ex, info, cfg)
     launch_relic_ui(
         model=model,
         tokenizer=tokenizer,
         text_tokenizer=text_tokenizer,
         cfg=cfg,
         epistemic_index=epi,
+        steering_hook=steering_hook,
         is_gemma3=info["is_gemma3"],
         share=args.share,
     )
@@ -215,7 +276,13 @@ def main():
     parser = argparse.ArgumentParser(prog="soulkiller", description="Soulkiller Personal Verbal Engram CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_doc = sub.add_parser("doctor", help="Audit raw DM exports, platform counts, epistemic index, and GPU readiness")
+    p_drv = sub.add_parser("pull-drive", help="Pull personal DM export archives (.zip/.json/.js/.txt) from Google Drive")
+    p_drv.add_argument("source", help="Google Drive folder/file URL, Drive ID, or mounted Drive path")
+    p_drv.add_argument("-c", "--config", default="configs/default_soulkiller.yaml")
+    p_drv.add_argument("-d", "--dest", default=None, help="Destination directory (defaults to data.upload_dir)")
+    p_drv.set_defaults(func=cmd_pull_drive)
+
+    p_doc = sub.add_parser("doctor", help="Audit raw DM exports, PII scrubber, platform counts, epistemic index & GPU")
     p_doc.add_argument("-c", "--config", default="configs/default_soulkiller.yaml")
     p_doc.set_defaults(func=cmd_doctor)
 
@@ -233,7 +300,7 @@ def main():
     p_tr.add_argument("-c", "--config", default="configs/default_soulkiller.yaml")
     p_tr.set_defaults(func=cmd_train)
 
-    p_ch = sub.add_parser("chat", help="Launch Gradio Relic Terminal UI against base or trained adapter")
+    p_ch = sub.add_parser("chat", help="Launch Gradio Relic Terminal & Side-by-Side Turing Arena")
     p_ch.add_argument("-c", "--config", default="configs/default_soulkiller.yaml")
     p_ch.add_argument("--adapter", default=None, help="Path to saved Soulkiller LoRA adapter directory")
     p_ch.add_argument("--share", action="store_true", help="Create public Gradio share URL")
