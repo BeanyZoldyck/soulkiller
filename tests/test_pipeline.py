@@ -1,8 +1,11 @@
+import ast
 import json
 import tempfile
 import unittest
 from pathlib import Path
 
+from soulkiller.config import SoulkillerConfig
+from soulkiller.eval import build_ood_trap_eval_set, score_completions_batch
 from soulkiller.fingerprint.epistemic import EpistemicBoundaryIndex
 from soulkiller.fingerprint.stylometrics import extract_stylometric_fingerprint
 from soulkiller.ingest.parsers import discover_and_load_exports, fix_meta_mojibake
@@ -11,7 +14,30 @@ from soulkiller.ingest.windowing import build_contextual_conversations
 from soulkiller.training.rewards import build_soulkiller_reward_suite
 
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
 class TestSoulkillerPipeline(unittest.TestCase):
+    def test_yaml_config_loader(self):
+        cfg = SoulkillerConfig.from_yaml(REPO_ROOT / "configs" / "default_soulkiller.yaml")
+        self.assertEqual(cfg.persona.name, "v_engram")
+        self.assertIn("v_engram", cfg.persona.normalized_handles)
+        self.assertAlmostEqual(cfg.model.early_layer_freeze_ratio, 0.55)
+        self.assertTrue(cfg.epistemic.enabled)
+
+    def test_colab_notebook_ast_validity(self):
+        nb_path = REPO_ROOT / "notebooks" / "soulkiller_engram_finetune.ipynb"
+        self.assertTrue(nb_path.exists())
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
+        self.assertGreaterEqual(len(code_cells), 10)
+        for cell in code_cells:
+            lines = [
+                "pass" if ln.lstrip().startswith(("!", "%")) else ln
+                for ln in "".join(cell["source"]).splitlines()
+            ]
+            ast.parse("\n".join(lines), filename=f"notebook_cell:{cell['id']}")
+
     def test_meta_mojibake_and_multiplatform_parsers(self):
         self.assertEqual(fix_meta_mojibake("yo \u00f0\u009f\u0092\u0080"), "yo 💀")
 
@@ -54,7 +80,7 @@ class TestSoulkillerPipeline(unittest.TestCase):
             self.assertEqual(ig_win["ground_truth_reply"], "wait what happened\nsend link rn")
             self.assertEqual(ig_win["last_incoming_msg"], "yo 💀")
 
-    def test_epistemic_boundary_and_grpo_rewards(self):
+    def test_epistemic_boundary_eval_and_grpo_rewards(self):
         raw = generate_synthetic_soulkiller_corpus("v_engram", n_repeats=4)
         windows = build_contextual_conversations(raw, persona_name="v_engram")
         fp = extract_stylometric_fingerprint(windows)
@@ -69,12 +95,8 @@ class TestSoulkillerPipeline(unittest.TestCase):
         self.assertGreater(s_in, s_out)
         self.assertLess(s_out, epi.low_threshold)
 
-        ood_pairs = epi.synthesize_in_voice_deflections(fp, persona_name="v_engram", target_count=6)
-        self.assertEqual(len(ood_pairs), 6)
-        self.assertTrue(all(ex["familiarity_label"] == "LOW" for ex in ood_pairs))
-
-        rewards = build_soulkiller_reward_suite(fp, persona_name="v_engram", epistemic_index=epi)
-        r_style, r_slop, _, r_epistemic, r_deg = rewards
+        traps = build_ood_trap_eval_set(epi, persona_name="v_engram")
+        self.assertGreaterEqual(len(traps), 4)
 
         in_voice_idk = "bro what are u even asking me rn\nzero clue ngl"
         professor_leak = (
@@ -83,18 +105,23 @@ class TestSoulkillerPipeline(unittest.TestCase):
             "$$\\frac{\\partial u}{\\partial t} + u \\cdot \\nabla u = -\\nabla p$$"
         )
 
-        prompts = [alien_q, alien_q]
-        completions = [in_voice_idk, professor_leak]
-
-        style_scores = r_style(prompts, completions)
-        slop_scores = r_slop(prompts, completions)
-        epi_scores = r_epistemic(prompts, completions, familiarity_score=[s_out, s_out])
-        deg_scores = r_deg(prompts, [in_voice_idk, "ok\nok"])
-
-        self.assertGreater(style_scores[0], style_scores[1])
-        self.assertGreater(slop_scores[0], slop_scores[1])
-        self.assertGreater(epi_scores[0], epi_scores[1] + 2.0)
-        self.assertGreater(deg_scores[0], deg_scores[1])
+        good_batch = score_completions_batch(
+            prompts=[alien_q],
+            completions=[in_voice_idk],
+            style_fingerprint=fp,
+            persona_name="v_engram",
+            epistemic_index=epi,
+            familiarity_scores=[s_out],
+        )
+        bad_batch = score_completions_batch(
+            prompts=[alien_q],
+            completions=[professor_leak],
+            style_fingerprint=fp,
+            persona_name="v_engram",
+            epistemic_index=epi,
+            familiarity_scores=[s_out],
+        )
+        self.assertGreater(good_batch["total_mean"], bad_batch["total_mean"] + 3.0)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 import argparse
+from collections import Counter
 import json
 import random
 from pathlib import Path
@@ -25,7 +26,6 @@ def _prepare_dataset_and_profile(cfg: SoulkillerConfig, embedder=None):
     else:
         raw_corpus = uploaded + generate_synthetic_soulkiller_corpus(cfg.persona.name, n_repeats=8)
 
-    # First pass to fit EpistemicBoundaryIndex on authentic corpus
     initial_windows = build_contextual_conversations(
         raw_corpus,
         persona_name=cfg.persona.name,
@@ -43,7 +43,6 @@ def _prepare_dataset_and_profile(cfg: SoulkillerConfig, embedder=None):
         embedder=embedder,
     ).fit(initial_windows)
 
-    # Tag windows with calibrated corpus familiarity labels
     examples = build_contextual_conversations(
         raw_corpus,
         persona_name=cfg.persona.name,
@@ -67,12 +66,38 @@ def _prepare_dataset_and_profile(cfg: SoulkillerConfig, embedder=None):
 
     random.shuffle(examples)
     split = max(1, int(len(examples) * (1.0 - cfg.data.eval_holdout_ratio)))
-    return examples[:split], examples[split:], fingerprint, epistemic_idx
+    return examples[:split], examples[split:], fingerprint, epistemic_idx, uploaded, raw_corpus
+
+
+def cmd_doctor(args):
+    cfg = SoulkillerConfig.from_yaml(args.config)
+    train_ex, eval_ex, fp, epi, uploaded, raw_corpus = _prepare_dataset_and_profile(cfg)
+    plat_counts = Counter(m.platform for m in raw_corpus)
+    self_msgs = sum(1 for m in raw_corpus if m.is_self)
+    peer_msgs = len(raw_corpus) - self_msgs
+
+    gpu_info = "CPU-only (install torch with CUDA for local training, or use notebooks/soulkiller_engram_finetune.ipynb)"
+    try:
+        import torch
+        if torch.cuda.is_available():
+            p = torch.cuda.get_device_properties(0)
+            gpu_info = f"{p.name} ({p.total_memory / (1024**3):.1f} GB VRAM, bf16={torch.cuda.is_bf16_supported()})"
+    except ImportError:
+        pass
+
+    print(f"🩺 === Soulkiller Doctor :: {cfg.persona.name} ===")
+    print(f"  • Upload directory   : {cfg.data.upload_dir} ({len(uploaded)} uploaded messages found)")
+    print(f"  • Active corpus      : {len(raw_corpus)} messages ({self_msgs} self / {peer_msgs} external)")
+    print(f"  • Platform breakdown : {dict(plat_counts)}")
+    print(f"  • Windowed samples   : {len(train_ex)} train / {len(eval_ex)} eval (OOD mix={cfg.epistemic.ood_mix_ratio*100:.0f}%)")
+    print(f"  • Deflections mined  : {len(epi.mined_deflections)} authentic 'idk' turns indexed")
+    print(f"  • Backbone & split   : {cfg.model.backbone} (freeze bottom {cfg.model.early_layer_freeze_ratio*100:.0f}%)")
+    print(f"  • Compute device     : {gpu_info}")
 
 
 def cmd_fingerprint(args):
     cfg = SoulkillerConfig.from_yaml(args.config)
-    train_ex, eval_ex, fp, epi = _prepare_dataset_and_profile(cfg)
+    train_ex, eval_ex, fp, epi, _, _ = _prepare_dataset_and_profile(cfg)
     print(f"=== Soulkiller Profile :: {cfg.persona.name} ===")
     print(f"Train windows : {len(train_ex)} | Eval windows : {len(eval_ex)}")
     print(f"Median length : {fp['median_chars']:.0f} chars ({fp['median_words']:.1f} words)")
@@ -88,7 +113,7 @@ def cmd_fingerprint(args):
 
 def cmd_export_jsonl(args):
     cfg = SoulkillerConfig.from_yaml(args.config)
-    train_ex, eval_ex, _, _ = _prepare_dataset_and_profile(cfg)
+    train_ex, eval_ex, _, _, _, _ = _prepare_dataset_and_profile(cfg)
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as f:
@@ -100,16 +125,19 @@ def cmd_export_jsonl(args):
 def cmd_train(args):
     import torch
     from sentence_transformers import SentenceTransformer
+    from soulkiller.eval import run_evaluation_report
     from soulkiller.modeling.loader import load_backbone_with_late_lora
+    from soulkiller.modeling.templates import format_chat_for_model
     from soulkiller.training.rewards import build_soulkiller_reward_suite
     from soulkiller.training.sft import run_sft_stage
     from soulkiller.training.grpo import run_grpo_stage
+    from unsloth import FastLanguageModel, FastModel
 
     cfg = SoulkillerConfig.from_yaml(args.config)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     embedder = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2", device=device)
 
-    train_ex, eval_ex, fp, epi = _prepare_dataset_and_profile(cfg, embedder=embedder)
+    train_ex, eval_ex, fp, epi, _, _ = _prepare_dataset_and_profile(cfg, embedder=embedder)
     model, tokenizer, text_tokenizer, info = load_backbone_with_late_lora(cfg.model, seed=cfg.seed)
     print(
         f"Loaded {cfg.model.backbone}: froze layers 0..{info['cutoff_layer']-1}, "
@@ -133,10 +161,63 @@ def cmd_train(args):
     tokenizer.save_pretrained(save_dir)
     print(f"Saved final Soulkiller adapter to {save_dir}")
 
+    def _gen(prompt_messages, _fam):
+        if info["is_gemma3"]:
+            FastModel.for_inference(model)
+        else:
+            FastLanguageModel.for_inference(model)
+        p_str = format_chat_for_model(tokenizer, prompt_messages, model_name=cfg.model.backbone, add_generation_prompt=True)
+        inp = text_tokenizer([p_str], return_tensors="pt").to(model.device)
+        with torch.no_grad():
+            out = model.generate(**inp, max_new_tokens=140, temperature=0.65, top_p=0.9, do_sample=True)
+        return text_tokenizer.decode(out[0][inp["input_ids"].shape[1]:], skip_special_tokens=True).strip()
+
+    report = run_evaluation_report(
+        generate_fn=_gen,
+        eval_examples=eval_ex,
+        style_fingerprint=fp,
+        persona_name=cfg.persona.name,
+        epistemic_index=epi,
+        output_json_path=f"./checkpoints/{cfg.persona.name}_eval_report.json",
+        embedder=embedder,
+    )
+    print(
+        f"Eval Summary -> Held-out DM score: {report['held_out_dm_metrics']['total_mean']:.3f} | "
+        f"OOD Trap score: {report['ood_epistemic_trap_metrics']['total_mean']:.3f}"
+    )
+
+
+def cmd_chat(args):
+    import torch
+    from sentence_transformers import SentenceTransformer
+    from soulkiller.modeling.loader import load_backbone_with_late_lora
+    from soulkiller.ui import launch_relic_ui
+
+    cfg = SoulkillerConfig.from_yaml(args.config)
+    if args.adapter:
+        cfg.model.backbone = args.adapter
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    embedder = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2", device=device)
+    _, _, _, epi, _, _ = _prepare_dataset_and_profile(cfg, embedder=embedder)
+    model, tokenizer, text_tokenizer, info = load_backbone_with_late_lora(cfg.model, seed=cfg.seed)
+    launch_relic_ui(
+        model=model,
+        tokenizer=tokenizer,
+        text_tokenizer=text_tokenizer,
+        cfg=cfg,
+        epistemic_index=epi,
+        is_gemma3=info["is_gemma3"],
+        share=args.share,
+    )
+
 
 def main():
     parser = argparse.ArgumentParser(prog="soulkiller", description="Soulkiller Personal Verbal Engram CLI")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_doc = sub.add_parser("doctor", help="Audit raw DM exports, platform counts, epistemic index, and GPU readiness")
+    p_doc.add_argument("-c", "--config", default="configs/default_soulkiller.yaml")
+    p_doc.set_defaults(func=cmd_doctor)
 
     p_fp = sub.add_parser("fingerprint", help="Inspect extracted stylometric profile and epistemic familiarity")
     p_fp.add_argument("-c", "--config", default="configs/default_soulkiller.yaml")
@@ -148,9 +229,15 @@ def main():
     p_ex.add_argument("-o", "--output", default="data/processed/windows.personal.jsonl")
     p_ex.set_defaults(func=cmd_export_jsonl)
 
-    p_tr = sub.add_parser("train", help="Run Stage 1 Late-Layer SFT + Stage 2 Soulkiller GRPO")
+    p_tr = sub.add_parser("train", help="Run Stage 1 Late-Layer SFT + Stage 2 Soulkiller GRPO + Eval Report")
     p_tr.add_argument("-c", "--config", default="configs/default_soulkiller.yaml")
     p_tr.set_defaults(func=cmd_train)
+
+    p_ch = sub.add_parser("chat", help="Launch Gradio Relic Terminal UI against base or trained adapter")
+    p_ch.add_argument("-c", "--config", default="configs/default_soulkiller.yaml")
+    p_ch.add_argument("--adapter", default=None, help="Path to saved Soulkiller LoRA adapter directory")
+    p_ch.add_argument("--share", action="store_true", help="Create public Gradio share URL")
+    p_ch.set_defaults(func=cmd_chat)
 
     args = parser.parse_args()
     args.func(args)
